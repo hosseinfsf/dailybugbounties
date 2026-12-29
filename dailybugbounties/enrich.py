@@ -17,15 +17,21 @@ DEVPOOL_ROLE_WARNING = "> You must be a core team member, or an administrator to
 
 PR_FIELD = "    closedByPullRequestsReferences(first: 10, includeClosedPrs: false) { totalCount }\n"
 
+# Scan the first AND last 100 comments: early /attempt+/claim and recent
+# competition both matter, and one page of 30 missed both on busy issues.
+# Distinct node ids dedupe the overlap; if totalCount exceeds what was
+# scanned the bounty is flagged attempts_truncated instead of looking quiet.
+_COMMENT_NODES = "nodes { id author { login __typename } body }"
 FIELDS = """
   stargazerCount isArchived primaryLanguage { name }
-  issue(number: %d) {
+  issue(number: %%d) {
     state title createdAt updatedAt locked
-    labels(first: 10) { nodes { name } }
+    labels(first: 20) { nodes { name } }
     assignees(first: 5) { nodes { login } }
-    comments(first: 30) { totalCount nodes { author { login __typename } body } }
-%s  }
-"""
+    comments(first: 100) { totalCount %s }
+    comments_last: comments(last: 100) { totalCount %s }
+%%s  }
+""" % (_COMMENT_NODES, _COMMENT_NODES)
 
 
 def build_query(batch: List[Bounty], with_prs: bool = True) -> str:
@@ -63,8 +69,18 @@ def apply(b: Bounty, repo: dict) -> None:
     b.updated_at = issue.get("updatedAt") or b.updated_at
     b.labels = sorted({n["name"] for n in (issue.get("labels") or {}).get("nodes", [])} | set(b.labels))
     comments = (issue.get("comments") or {})
-    nodes = comments.get("nodes") or []
+    # Merge first+last pages, deduped by comment id (fall back to body+author
+    # for fixtures/older payloads without ids).
+    seen, nodes = set(), []
+    for page in (comments, issue.get("comments_last") or {}):
+        for c in page.get("nodes") or []:
+            key = c.get("id") or ((c.get("author") or {}).get("login"), c.get("body"))
+            if key not in seen:
+                seen.add(key)
+                nodes.append(c)
     b.comments = comments.get("totalCount", b.comments)
+    b.comments_scanned = len(nodes)
+    b.attempts_truncated = bool(b.comments and b.comments > len(nodes))
     b.open_prs = ((issue.get("closedByPullRequestsReferences") or {}).get("totalCount")) or 0
     b.assignees = [n["login"] for n in (issue.get("assignees") or {}).get("nodes", []) if n and n.get("login")]
     bodies = [(c.get("body") or "").strip().lower() for c in nodes]
@@ -91,13 +107,17 @@ def _schema_error(resp: dict) -> bool:
         for e in resp.get("errors") or [])
 
 
-def enrich(gh: GitHub, bounties: Dict[str, Bounty]) -> None:
+def enrich(gh: GitHub, bounties: Dict[str, Bounty]) -> dict:
+    """Enrich in place; return batch health so partial data is visible."""
+    stats = {"authed": gh.authed, "issues": 0, "batches": 0, "failed_batches": 0}
     if not gh.authed:
         log.warning("no GITHUB_TOKEN: skipping enrichment (state, stars, Algora amounts)")
-        return
+        return stats
     items = [b for b in bounties.values() if b.is_issue]  # listings live off GitHub
+    stats["issues"] = len(items)
     with_prs = True
     for start in range(0, len(items), config.GRAPHQL_BATCH):
+        stats["batches"] += 1
         batch = items[start:start + config.GRAPHQL_BATCH]
         try:
             resp = gh.graphql(build_query(batch, with_prs))
@@ -106,6 +126,7 @@ def enrich(gh: GitHub, bounties: Dict[str, Bounty]) -> None:
                 with_prs = False
                 resp = gh.graphql(build_query(batch, with_prs))
         except Exception as e:
+            stats["failed_batches"] += 1
             log.error("graphql batch %d failed: %s", start, e)
             continue
         data = resp.get("data") or {}
@@ -116,3 +137,4 @@ def enrich(gh: GitHub, bounties: Dict[str, Bounty]) -> None:
             else:
                 apply(b, repo)
     log.info("enriched %d issues", len(items))
+    return stats

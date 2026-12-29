@@ -63,6 +63,14 @@ class Bounty:
     paid_before: int = 0           # paid bounties seen in this repo before
     verified_payer: bool = False
     kyc: Optional[bool] = None     # identity check needed to get paid (security programs)
+    payment_asset: Optional[str] = None    # USDT / USDC when known (intelligence layer)
+    payment_network: Optional[str] = None  # TRC20 / SOLANA / ... when known
+    min_withdrawal_usd: Optional[float] = None
+    evidence_level: Optional[str] = None   # funded/confirmed/proposed/title_only
+    countries_allowed: List[str] = field(default_factory=list)   # ISO codes, explicit only
+    countries_excluded: List[str] = field(default_factory=list)
+    comments_scanned: int = 0     # distinct comments actually inspected for attempts
+    attempts_truncated: bool = False  # more comments exist than were scanned
     first_seen: Optional[str] = None
     start_role_denied: bool = False  # DevPool bot reported a core-team restriction on this issue
 
@@ -107,6 +115,14 @@ class Bounty:
         for attr in ("title", "body", "created_at", "updated_at", "language"):
             if not getattr(self, attr) and getattr(other, attr):
                 setattr(self, attr, getattr(other, attr))
+        for attr in ("payment_asset", "payment_network", "evidence_level",
+                     "min_withdrawal_usd", "kyc"):
+            if getattr(self, attr) is None and getattr(other, attr) is not None:
+                setattr(self, attr, getattr(other, attr))
+        self.countries_allowed = sorted(set(self.countries_allowed) | set(other.countries_allowed))
+        self.countries_excluded = sorted(set(self.countries_excluded) | set(other.countries_excluded))
+        self.verified_payer = self.verified_payer or other.verified_payer
+        self.paid_before = max(self.paid_before, other.paid_before)
         self.labels = sorted(set(self.labels) | set(other.labels))
         self.languages = sorted(set(self.languages) | set(other.languages))
         self.attempts = max(self.attempts, other.attempts)
